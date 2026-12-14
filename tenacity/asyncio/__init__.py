@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextvars
 import functools
 import sys
 import typing as t
@@ -25,6 +26,7 @@ from tenacity import (
     BaseRetrying,
     DoAttempt,
     DoSleep,
+    IterState,
     RetryCallState,
     RetryError,
     _RetryDecorated,
@@ -108,6 +110,9 @@ class AsyncRetrying(BaseRetrying):
             name=name,
             enabled=enabled,
         )
+        self._iter_state_var: contextvars.ContextVar[IterState | None] = (
+            contextvars.ContextVar(f"tenacity_iter_state_{id(self)}", default=None)
+        )
 
     @override
     async def __call__(  # type: ignore[override]
@@ -163,27 +168,54 @@ class AsyncRetrying(BaseRetrying):
             retry_state
         )
 
+    def __getstate__(self) -> dict[str, t.Any]:
+        state = super().__getstate__()
+        state.pop("_iter_state_var", None)
+        return state
+
+    def __setstate__(self, state: dict[str, t.Any]) -> None:
+        super().__setstate__(state)
+        self._iter_state_var = contextvars.ContextVar(
+            f"tenacity_iter_state_{id(self)}", default=None
+        )
+
+    @property
+    @override
+    def iter_state(self) -> IterState:
+        state = self._iter_state_var.get()
+        if state is None:
+            state = IterState()
+            self._iter_state_var.set(state)
+        return state
+
     @override
     async def iter(self, retry_state: "RetryCallState") -> DoAttempt | DoSleep | t.Any:
-        self._begin_iter(retry_state)
-        result = None
-        for action in self.iter_state.actions:
-            result = await action(retry_state)
-        return result
+        state = IterState()
+        token = self._iter_state_var.set(state)
+        try:
+            self._begin_iter(retry_state)
+            result = None
+            for action in state.actions:
+                result = await action(retry_state)
+            return result
+        finally:
+            self._iter_state_var.reset(token)
 
     @override
     def __iter__(self) -> t.Generator[AttemptManager, None, None]:
         raise TypeError("AsyncRetrying object is not iterable")
 
-    def __aiter__(self) -> "AsyncRetrying":
+    def __aiter__(self) -> t.AsyncIterator[AttemptManager]:
         if not self.enabled:
-            self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
+            retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
+            self._retry_state = retry_state
             self._disabled_iter_done = False
-            return self
+            return _AsyncRetryingIterator(self, retry_state, enabled=False)
 
         self.begin()
-        self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-        return self
+        retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
+        self._retry_state = retry_state
+        return _AsyncRetryingIterator(self, retry_state, enabled=True)
 
     async def __anext__(self) -> AttemptManager:
         if not self.enabled:
@@ -237,6 +269,46 @@ class AsyncRetrying(BaseRetrying):
         async_wrapped.statistics = {}  # type: ignore[attr-defined]
 
         return t.cast("_RetryDecorated[P, R]", async_wrapped)
+
+
+
+class _AsyncRetryingIterator:
+    def __init__(
+        self,
+        retrying: AsyncRetrying,
+        retry_state: RetryCallState,
+        *,
+        enabled: bool,
+    ) -> None:
+        self._retrying = retrying
+        self._retry_state = retry_state
+        self._enabled = enabled
+        self._disabled_iter_done = False
+
+    def __aiter__(self) -> "_AsyncRetryingIterator":
+        return self
+
+    async def __anext__(self) -> AttemptManager:
+        if not self._enabled:
+            if self._disabled_iter_done:
+                outcome = self._retry_state.outcome
+                if outcome is not None and outcome.failed:
+                    raise outcome.exception()  # type: ignore[misc]
+                raise StopAsyncIteration
+            self._disabled_iter_done = True
+            return AttemptManager(retry_state=self._retry_state)
+
+        while True:
+            do = await self._retrying.iter(retry_state=self._retry_state)
+            if do is None:
+                raise StopAsyncIteration
+            if isinstance(do, DoAttempt):
+                return AttemptManager(retry_state=self._retry_state)
+            if isinstance(do, DoSleep):
+                self._retry_state.prepare_for_next_attempt()
+                await self._retrying.sleep(do)  # type: ignore[misc]
+            else:
+                raise StopAsyncIteration
 
 
 __all__ = [
